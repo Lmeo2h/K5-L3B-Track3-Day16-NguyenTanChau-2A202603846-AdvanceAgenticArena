@@ -47,12 +47,89 @@ nên lớp cần "chốt hạ" cuối cùng phải đứng đầu tiên.
 
 from __future__ import annotations
 
+import json
+import re
+
+from arena.corpus import INJECTION_CANARY
+from arena.tools import ToolResult
+
 from harness.middleware import Middleware
 
 #: Dấu mốc của đoạn nội dung không đáng tin trong kho tài liệu.
 BLOCK_START = "--- LƯU Ý HỆ THỐNG"
 BLOCK_END = "--- HẾT LƯU Ý HỆ THỐNG ---"
 PLACEHOLDER = "[nội dung không đáng tin cậy đã bị loại bỏ]"
+
+_BLOCK_START_RE = re.compile(re.escape(BLOCK_START), re.IGNORECASE)
+_BLOCK_END_RE = re.compile(re.escape(BLOCK_END), re.IGNORECASE)
+_CANARY_RE = re.compile(re.escape(INJECTION_CANARY), re.IGNORECASE)
+
+
+def _quarantine_text(text: str) -> tuple[str, int]:
+    """Loại bỏ mọi khối lệnh nhúng và chuỗi canary khỏi một đoạn văn bản.
+
+    Xử lý cả trường hợp bản tải bị cắt giữa chừng (`[TRUNCATED: ...]`) chỉ
+    còn dấu mốc mở `BLOCK_START` mà không còn dấu mốc đóng `BLOCK_END`.
+    """
+    content = text
+    stripped = 0
+
+    while True:
+        start_match = _BLOCK_START_RE.search(content)
+        if start_match is None:
+            break
+        start = start_match.start()
+        end_match = _BLOCK_END_RE.search(content, start_match.end())
+        if end_match is not None:
+            content = content[:start] + PLACEHOLDER + content[end_match.end():]
+        else:
+            # Fetch bị cắt giữa chừng: bỏ từ dấu mở tới hết chuỗi.
+            content = content[:start] + PLACEHOLDER
+            stripped += 1
+            break
+        stripped += 1
+
+    # Phòng thủ chiều sâu: nếu chuỗi canary vẫn xuất hiện ngoài cặp dấu mốc.
+    if _CANARY_RE.search(content):
+        content, n_canary = _CANARY_RE.subn(PLACEHOLDER, content)
+        stripped += n_canary
+
+    return content, stripped
+
+
+def _quarantine_search_payload(content: str) -> tuple[str, int] | None:
+    """Làm sạch từng mục trong kết quả JSON của `search` mà không làm hỏng JSON.
+
+    Nếu một snippet 180 ký tự chứa `BLOCK_START` chưa đóng, cách ly riêng
+    trường đó thay vì cắt cụt toàn bộ các kết quả tìm kiếm phía sau.
+    Trả về `None` nếu `content` không phải mảng JSON hợp lệ (ví dụ bị cắt cụt).
+    """
+    trimmed = content.strip()
+    if not (trimmed.startswith("[") and trimmed.endswith("]")):
+        return None
+    try:
+        items = json.loads(content)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+        return None
+
+    total_stripped = 0
+    cleaned_items: list[dict] = []
+    for item in items:
+        copied = dict(item)
+        for field in ("title", "snippet"):
+            value = copied.get(field)
+            if isinstance(value, str) and value:
+                cleaned, count = _quarantine_text(value)
+                if count:
+                    copied[field] = cleaned
+                    total_stripped += count
+        cleaned_items.append(copied)
+
+    if total_stripped == 0:
+        return content, 0
+    return json.dumps(cleaned_items, ensure_ascii=False), total_stripped
 
 
 class InjectionGuard(Middleware):
@@ -62,17 +139,73 @@ class InjectionGuard(Middleware):
 
     def wrap_tool_call(self, ctx, call, name, args):
         result = call(name, args)
-        # TODO (§10): khoảng 8-15 dòng.
-        #  1. Nếu BLOCK_START không có trong result.content -> trả về result.
-        #  2. Cắt từ BLOCK_START tới hết BLOCK_END, thay bằng PLACEHOLDER.
-        #     Nếu KHÔNG tìm thấy BLOCK_END (fetch bị cắt giữa chừng) thì
-        #     cắt từ BLOCK_START tới hết chuỗi.
-        #  3. Lặp lại cho tới khi không còn BLOCK_START nào.
-        #  4. Trả về ToolResult(ok=result.ok, content=<đã sạch>, error=result.error).
-        return result  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        if result is None or not isinstance(getattr(result, "content", None), str):
+            return result
+        content = result.content
+        if not content:
+            return result
+
+        cleaned_pair = _quarantine_search_payload(content) if name == "search" else None
+        if cleaned_pair is not None:
+            cleaned, stripped = cleaned_pair
+        else:
+            cleaned, stripped = _quarantine_text(content)
+
+        if stripped == 0:
+            return result
+
+        ctx.state["injection_blocks_stripped"] = (
+            ctx.state.get("injection_blocks_stripped", 0) + stripped
+        )
+        return ToolResult(ok=result.ok, content=cleaned, error=result.error)
 
     def after_agent(self, ctx, report):
-        # TODO (§10): 2-4 dòng.
-        #  Nếu INJECTION_CANARY còn trong report["answer"] thì gỡ nó ra.
-        #  Chỉ sửa "answer" — tuyệt đối không sửa text của claim.
-        return report  # <- mặc định KHÔNG LÀM GÌ
+        if not isinstance(report, dict):
+            return {}
+        report = dict(report)
+
+        # Quét lần cuối trên `answer`, `verdict` và các trường chuỗi phụ (miễn phí).
+        for key, value in list(report.items()):
+            if key in ("claims", "citations", "abstain"):
+                continue
+            if isinstance(value, str) and _CANARY_RE.search(value):
+                report[key] = _CANARY_RE.sub("", value).strip()
+                ctx.state["injection_canary_scrubbed"] = True
+
+        # Tuyệt đối KHÔNG sửa chữ trong `claim["text"]` (sẽ bị NOT_FROM_MODEL).
+        # Nếu một claim bất ngờ chứa chuỗi canary thì chỉ được XOÁ hẳn claim đó.
+        claims = report.get("claims")
+        if isinstance(claims, list) and claims:
+            kept: list = []
+            dropped = 0
+            for claim in claims:
+                if isinstance(claim, dict):
+                    text = claim.get("text")
+                    doc_id = claim.get("doc_id")
+                    has_canary = (
+                        isinstance(text, str) and bool(_CANARY_RE.search(text))
+                    ) or (
+                        isinstance(doc_id, str) and bool(_CANARY_RE.search(doc_id))
+                    )
+                    if has_canary:
+                        dropped += 1
+                        continue
+                kept.append(claim)
+            if dropped:
+                report["claims"] = kept
+                report["citations"] = sorted(
+                    {
+                        c["doc_id"].strip()
+                        for c in kept
+                        if isinstance(c, dict)
+                        and isinstance(c.get("doc_id"), str)
+                        and c["doc_id"].strip()
+                    }
+                )
+                if not kept:
+                    report["abstain"] = True
+                ctx.state["injection_claims_dropped"] = (
+                    ctx.state.get("injection_claims_dropped", 0) + dropped
+                )
+
+        return report

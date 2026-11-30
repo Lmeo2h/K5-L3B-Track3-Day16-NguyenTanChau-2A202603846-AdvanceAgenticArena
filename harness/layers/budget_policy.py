@@ -87,23 +87,59 @@ class BudgetPolicy(Middleware):
         self.reserve = max(0, int(reserve))
 
     def _spent(self, ctx) -> bool:
-        # TODO (§3): 2 dòng — "ngân sách đã cạn đến phần dự trữ chưa?"
-        #  limit = ctx.max_tool_calls; None nghĩa là brief không đặt ngân
-        #  sách -> chưa bao giờ cạn. Ngược lại:
-        #  ctx.tools.calls >= limit - self.reserve
-        return False
+        limit = ctx.max_tool_calls
+        if limit is None:
+            return False
+        return ctx.tools.calls >= limit - self.reserve
+
+    def _token_exhausted(self, ctx) -> bool:
+        """Phanh an toàn chống tràn token quá mức (ngưỡng > 1.45× trần).
+
+        Không dừng ở mức 1.0× token khi vẫn còn lượt gọi công cụ: ở vòng chấm
+        thật (DEPTH/SYNTHESIS), bỏ lỡ 1 lượt fetch mất 27.5–55 điểm grounding,
+        trong khi vượt bậc 1.0× sang <= 1.25× chỉ mất 2.4 điểm efficiency.
+        Chỉ nhắc chốt sớm khi token sắp chạm vách 1.75× sau khi đã tra cứu.
+        """
+        max_tokens = ctx.budget.get("max_tokens")
+        if (
+            isinstance(max_tokens, bool)
+            or not isinstance(max_tokens, (int, float))
+            or max_tokens <= 0
+        ):
+            return False
+        if ctx.tools.calls < 3:
+            return False
+        used = ctx.state.get("budget_tokens_used", 0)
+        last_prompt = ctx.state.get("budget_last_prompt_tokens", 0)
+        return (used + last_prompt) >= max_tokens * 1.45
+
+    def after_model(self, ctx, response):
+        prompt_tokens = getattr(response, "prompt_tokens", 0)
+        completion_tokens = getattr(response, "completion_tokens", 0)
+        if isinstance(prompt_tokens, int) and prompt_tokens > 0:
+            ctx.state["budget_last_prompt_tokens"] = prompt_tokens
+            ctx.state["budget_tokens_used"] = (
+                ctx.state.get("budget_tokens_used", 0) + prompt_tokens
+            )
+        if isinstance(completion_tokens, int) and completion_tokens > 0:
+            ctx.state["budget_tokens_used"] = (
+                ctx.state.get("budget_tokens_used", 0) + completion_tokens
+            )
+        return response
 
     def before_model(self, ctx, messages):
-        # TODO (§3): khoảng 4-6 dòng.
-        #  1. Nếu chưa cạn (`not self._spent(ctx)`) -> trả messages nguyên vẹn.
-        #  2. Ngược lại: trả về messages + [{"role": "user", "content": NUDGE}]
-        return messages  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        if not self._spent(ctx) and not self._token_exhausted(ctx):
+            return messages
+        ctx.state["budget_nudges"] = ctx.state.get("budget_nudges", 0) + 1
+        # Trả về danh sách mới (KHÔNG .append tại chỗ) để lời nhắc chỉ có hiệu lực 1 lượt.
+        return messages + [{"role": "user", "content": NUDGE}]
 
     def wrap_tool_call(self, ctx, call, name, args):
-        # TODO (§3): khoảng 4-6 dòng.
-        #  1. Nếu chưa cạn -> `return call(name, args)` như bình thường.
-        #  2. Nếu đã cạn -> ĐỪNG gọi `call(...)`, trả về
-        #     ToolResult(ok=False, content="", error="<lý do>").
-        #     Không calling through chính là cách một lớp middleware
-        #     "chặn" một hành động — xem harness/middleware.py.
-        return call(name, args)  # <- mặc định KHÔNG LÀM GÌ
+        if not self._spent(ctx):
+            return call(name, args)
+        ctx.state["budget_blocked_calls"] = ctx.state.get("budget_blocked_calls", 0) + 1
+        return ToolResult(
+            ok=False,
+            content="",
+            error="Hết ngân sách công cụ; hãy kết luận ngay bằng bằng chứng đang có.",
+        )

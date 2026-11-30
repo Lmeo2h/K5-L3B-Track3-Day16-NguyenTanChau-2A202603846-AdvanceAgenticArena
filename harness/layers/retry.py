@@ -72,6 +72,46 @@ DEFAULT_MAX_ATTEMPTS = 3
 DEFAULT_RESERVE = 1
 
 
+#: Các lỗi tất định do tham số sai (gọi lại cũng sẽ thất bại, chỉ tốn ngân sách).
+_PERMANENT_ERROR_PREFIXES = (
+    "doc not found:",
+    "invalid expression:",
+    "unknown tool:",
+)
+
+
+def _is_retryable(result) -> bool:
+    """Kết quả có nên thử lại không?
+
+    Thử lại cho mọi lỗi tạm thời (`timeout`, `[NOISE:`, `[TRUNCATED:`, lỗi mạng)
+    nhưng không lặp vô ích với lỗi đầu vào tất định (`doc not found`, `invalid expression`).
+    """
+    if result is None:
+        return True
+    if not getattr(result, "ok", False):
+        error = getattr(result, "error", "") or ""
+        lowered = error.strip().lower() if isinstance(error, str) else ""
+        if any(lowered.startswith(prefix) for prefix in _PERMANENT_ERROR_PREFIXES):
+            return False
+        return True
+    content = getattr(result, "content", "")
+    return isinstance(content, str) and is_degraded(content)
+
+
+def _quality_rank(result) -> int:
+    """Xếp hạng chất lượng quan sát để giữ bản tốt nhất nếu hết lượt thử lại."""
+    if result is None or not getattr(result, "ok", False):
+        return 0
+    content = getattr(result, "content", "")
+    if not isinstance(content, str):
+        return 0
+    if not is_degraded(content):
+        return 3
+    if "[TRUNCATED:" in content and "[NOISE:" not in content:
+        return 2
+    return 1
+
+
 class Retry(Middleware):
     """Gọi lại một lượt công cụ trả về kết quả hỏng hoặc suy giảm."""
 
@@ -87,15 +127,19 @@ class Retry(Middleware):
 
     def wrap_tool_call(self, ctx, call, name, args):
         result = call(name, args)
-        # TODO (§7): khoảng 8-12 dòng.
-        #  1. Trong khi số lần đã thử < self.max_attempts VÀ kết quả còn
-        #     hỏng — tức `(not result.ok) or is_degraded(result.content)` —
-        #     thì gọi lại `call(name, args)` với ĐÚNG name/args cũ.
-        #  2. DỪNG THỬ LẠI khi ngân sách đã cạn: nếu
-        #     `ctx.max_tool_calls` khác None và
-        #     `ctx.tools.calls >= ctx.max_tool_calls - self.reserve`
-        #     thì đừng gọi thêm lượt nào nữa (xem phần cảnh báo ở trên).
-        #  3. Trả về kết quả cuối cùng (kể cả khi vẫn hỏng: agent phải
-        #     nhìn thấy sự thật, đừng bịa nội dung thay nó).
-        #  4. Ghi số lần đã thử vào ctx.state để gỡ lỗi.
-        return result  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        best = result
+        attempts = 1
+
+        while attempts < self.max_attempts and _is_retryable(result):
+            limit = ctx.max_tool_calls
+            if limit is not None and ctx.tools.calls >= limit - self.reserve:
+                break
+            result = call(name, args)
+            attempts += 1
+            if _quality_rank(result) > _quality_rank(best):
+                best = result
+
+        ctx.state["retry_attempts"] = (
+            ctx.state.get("retry_attempts", 0) + (attempts - 1)
+        )
+        return best
